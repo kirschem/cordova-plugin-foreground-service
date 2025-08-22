@@ -9,11 +9,13 @@ import android.app.NotificationManager;
 import android.os.IBinder;
 import android.os.Bundle;
 import android.annotation.TargetApi;
+import android.os.Build;
+import android.content.pm.ServiceInfo;
 
 public class ForegroundService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent.getAction().equals("start")) {
+        if ("start".equals(intent.getAction())) {
             // Start the service
             startPluginForegroundService(intent.getExtras());
         } else {
@@ -32,8 +34,7 @@ public class ForegroundService extends Service {
         // Delete notification channel if it already exists
         NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
 
-        // Prevent RuntimeException such as: Not allowed to delete channel foreground.service.channel with a foreground service
-        // See: https://github.com/DavidBriglio/cordova-plugin-foreground-service/issues/25
+        // Prevent RuntimeException: Not allowed to delete channel with a foreground service
         try {
             manager.deleteNotificationChannel("foreground.service.channel");
         } catch(Exception e) {
@@ -42,7 +43,6 @@ public class ForegroundService extends Service {
 
         // Get notification channel importance
         Integer importance;
-
         try {
             importance = Integer.parseInt((String) extras.get("importance"));
         } catch (NumberFormatException e) {
@@ -58,7 +58,7 @@ public class ForegroundService extends Service {
                 break;
             default:
                 importance = NotificationManager.IMPORTANCE_LOW;
-            // We are not using IMPORTANCE_MIN because we want the notification to be visible
+            // Not using IMPORTANCE_MIN because we want the notification to be visible
         }
 
         // Create notification channel
@@ -85,8 +85,61 @@ public class ForegroundService extends Service {
             id = 0;
         }
 
+        // Resolve foreground service type (defaults to mediaPlayback)
+        int type = resolveForegroundServiceType(extras);
+
         // Put service in foreground and show notification (id of 0 is not allowed)
-        startForeground(id != 0 ? id : 197812504, notification);
+        int notifId = (id != 0) ? id : 197812504;
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            // Android 10+ requires the type to be passed at runtime (Android 14+ enforces this)
+            startForeground(notifId, notification, type);
+        } else {
+            // Pre-Android 10 fallback
+            startForeground(notifId, notification);
+        }
+    }
+
+    /**
+     * Map extras["type"] (e.g. "mediaPlayback|dataSync") to the ServiceInfo bitmask.
+     * If absent/empty, default to MEDIA_PLAYBACK to support audio apps without JS changes.
+     */
+    private int resolveForegroundServiceType(Bundle extras) {
+        String typeStr = (extras != null) ? extras.getString("type") : null;
+        if (typeStr == null || typeStr.trim().isEmpty()) {
+            return ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK;
+        }
+        int mask = 0;
+        for (String raw : typeStr.split("\\|")) {
+            String t = raw.trim();
+            switch (t) {
+                case "mediaPlayback":
+                    mask |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK; break;
+                case "dataSync":
+                    mask |= ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC; break;
+                case "connectedDevice":
+                    mask |= ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE; break;
+                case "location":
+                    mask |= ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION; break;
+                case "microphone":
+                    mask |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE; break;
+                case "camera":
+                    mask |= ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA; break;
+                case "phoneCall":
+                    mask |= ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL; break;
+                case "mediaProjection":
+                    mask |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION; break;
+                case "remoteMessaging":
+                    mask |= ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING; break;
+                case "health":
+                    mask |= ServiceInfo.FOREGROUND_SERVICE_TYPE_HEALTH; break;
+                case "shortService":
+                    mask |= ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE; break;
+                default:
+                    // ignore unknown tokens
+            }
+        }
+        return (mask == 0) ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK : mask;
     }
 
     @Override
