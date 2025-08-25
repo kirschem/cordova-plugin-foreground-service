@@ -11,101 +11,133 @@ import android.os.Bundle;
 import android.annotation.TargetApi;
 import android.os.Build;
 import android.content.pm.ServiceInfo;
+import android.content.SharedPreferences;
 
 public class ForegroundService extends Service {
+
+    private static final String DEFAULT_CHANNEL_ID = "foreground.service.channel";
+    private static final String DEFAULT_CHANNEL_NAME = "Background Services";
+    private static final String PREFS = "fgs_prefs";
+    // keys we persist
+    private static final String K_TITLE = "title";
+    private static final String K_TEXT = "text";
+    private static final String K_ICON = "icon";
+    private static final String K_ID = "id";
+    private static final String K_IMPORTANCE = "importance";
+    private static final String K_CHANNEL_ID = "channelId";
+    private static final String K_CHANNEL_NAME = "channelName";
+    private static final String K_TYPE = "type";
+
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if ("start".equals(intent.getAction())) {
-            // Start the service
-            startPluginForegroundService(intent.getExtras());
-        } else {
-            // Stop the service
+        // Android may call us with a null Intent (process restart when returning START_STICKY).
+        String action = intent != null ? intent.getAction() : null;
+        Bundle extras = intent != null ? intent.getExtras() : null;
+
+        if ("start".equals(action) || (action == null && extras != null)) {
+            startPluginForegroundService(extras);
+            return START_STICKY;
+        } else if ("stop".equals(action)) {
             stopForeground(true);
             stopSelf();
+            clearPersistedConfig();
+            return START_NOT_STICKY;
+        } else if (intent == null) {
+            // Process was restarted and we got a null intent. Try to restore last config.
+            Bundle restored = loadPersistedConfig();
+            if (restored != null) {
+                startPluginForegroundService(restored);
+                return START_STICKY;
+            } else {
+                // Nothing to restore; avoid restart loops.
+                stopSelf();
+                return START_NOT_STICKY;
+            }
+        } else {
+            // Unknown action: ignore safely.
+            return START_STICKY;
         }
-
-        return START_STICKY;
     }
 
     @TargetApi(26)
     private void startPluginForegroundService(Bundle extras) {
         Context context = getApplicationContext();
+        NotificationManager nm = getSystemService(NotificationManager.class);
 
-        // Delete notification channel if it already exists
-        NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        // Determine channel ID/name (allow overrides from extras)
+        String channelId = (extras != null && extras.getString(K_CHANNEL_ID) != null)
+                ? extras.getString(K_CHANNEL_ID) : DEFAULT_CHANNEL_ID;
+        String channelName = (extras != null && extras.getString(K_CHANNEL_NAME) != null)
+                ? extras.getString(K_CHANNEL_NAME) : DEFAULT_CHANNEL_NAME;
 
-        // Prevent RuntimeException: Not allowed to delete channel with a foreground service
+        // Parse desired importance from extras (1=LOW [default], 2=DEFAULT, 3=HIGH)
+        int importanceSetting = 1;
         try {
-            manager.deleteNotificationChannel("foreground.service.channel");
-        } catch(Exception e) {
-            e.printStackTrace();
+            if (extras != null && extras.get(K_IMPORTANCE) != null) {
+                importanceSetting = Integer.parseInt((String) extras.get(K_IMPORTANCE));
+            }
+        } catch (Exception ignored) { /* keep default */ }
+
+        int importance;
+        switch (importanceSetting) {
+            case 2:  importance = NotificationManager.IMPORTANCE_DEFAULT; break;
+            case 3:  importance = NotificationManager.IMPORTANCE_HIGH; break;
+            default: importance = NotificationManager.IMPORTANCE_LOW;  break;
         }
 
-        // Get notification channel importance
-        Integer importance;
+        // Create the channel IF missing. (Do NOT delete existing channels.)
+        NotificationChannel existing = nm.getNotificationChannel(channelId);
+        if (existing == null) {
+            NotificationChannel ch = new NotificationChannel(channelId, channelName, importance);
+            ch.setDescription("Enables background processing.");
+            nm.createNotificationChannel(ch);
+        }
+        // Note: channel importance cannot be changed once created. Use a new channelId if needed.
+
+        // Resolve small icon
+        int icon = 0;
+        if (extras != null && extras.getString(K_ICON) != null) {
+            icon = getResources().getIdentifier(extras.getString(K_ICON), "drawable", context.getPackageName());
+        }
+
+        // Build notification
+        CharSequence title = (extras != null && extras.get(K_TITLE) != null)
+                ? (CharSequence) extras.get(K_TITLE) : "Running";
+        CharSequence text  = (extras != null && extras.get(K_TEXT) != null)
+                ? (CharSequence) extras.get(K_TEXT)  : "Background service active";
+
+        Notification notification = new Notification.Builder(context, channelId)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setOngoing(true)
+                .setSmallIcon(icon == 0 ? 17301514 : icon) // fallback to star icon
+                .build();
+
+        // Notification ID
+        int id = 0;
         try {
-            importance = Integer.parseInt((String) extras.get("importance"));
-        } catch (NumberFormatException e) {
-            importance = 1;
-        }
-
-        switch(importance) {
-            case 2:
-                importance = NotificationManager.IMPORTANCE_DEFAULT;
-                break;
-            case 3:
-                importance = NotificationManager.IMPORTANCE_HIGH;
-                break;
-            default:
-                importance = NotificationManager.IMPORTANCE_LOW;
-            // Not using IMPORTANCE_MIN because we want the notification to be visible
-        }
-
-        // Create notification channel
-        NotificationChannel channel = new NotificationChannel("foreground.service.channel", "Background Services", importance);
-        channel.setDescription("Enables background processing.");
-        getSystemService(NotificationManager.class).createNotificationChannel(channel);
-
-        // Get notification icon
-        int icon = getResources().getIdentifier((String) extras.get("icon"), "drawable", context.getPackageName());
-
-        // Make notification
-        Notification notification = new Notification.Builder(context, "foreground.service.channel")
-            .setContentTitle((CharSequence) extras.get("title"))
-            .setContentText((CharSequence) extras.get("text"))
-            .setOngoing(true)
-            .setSmallIcon(icon == 0 ? 17301514 : icon) // Default is the star icon
-            .build();
-
-        // Get notification ID
-        Integer id;
-        try {
-            id = Integer.parseInt((String) extras.get("id"));
-        } catch (NumberFormatException e) {
-            id = 0;
-        }
-
-        // Resolve foreground service type (defaults to mediaPlayback)
-        int type = resolveForegroundServiceType(extras);
-
-        // Put service in foreground and show notification (id of 0 is not allowed)
+            if (extras != null && extras.get(K_ID) != null) {
+                id = Integer.parseInt((String) extras.get(K_ID));
+            }
+        } catch (Exception ignored) { /* keep default */ }
         int notifId = (id != 0) ? id : 197812504;
 
+        // Foreground Service TYPE (defaults to mediaPlayback). Accepts pipe-separated list.
+        int typeMask = resolveForegroundServiceType(extras);
+
+        // Persist config so we can restore on null-intent restarts
+        persistConfig(extras, channelId, channelName);
+
+        // Promote to foreground (use the 3-arg overload on Android 10+)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            // Android 10+ requires the type to be passed at runtime (Android 14+ enforces this)
-            startForeground(notifId, notification, type);
+            startForeground(notifId, notification, typeMask);
         } else {
-            // Pre-Android 10 fallback
             startForeground(notifId, notification);
         }
     }
 
-    /**
-     * Map extras["type"] (e.g. "mediaPlayback|dataSync") to the ServiceInfo bitmask.
-     * If absent/empty, default to MEDIA_PLAYBACK to support audio apps without JS changes.
-     */
     private int resolveForegroundServiceType(Bundle extras) {
-        String typeStr = (extras != null) ? extras.getString("type") : null;
+        String typeStr = (extras != null) ? extras.getString(K_TYPE) : null;
         if (typeStr == null || typeStr.trim().isEmpty()) {
             return ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK;
         }
@@ -140,6 +172,42 @@ public class ForegroundService extends Service {
             }
         }
         return (mask == 0) ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK : mask;
+    }
+
+    private void persistConfig(Bundle extras, String channelId, String channelName) {
+        if (extras == null) return;
+        SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
+        SharedPreferences.Editor ed = sp.edit();
+        ed.putString(K_TITLE, extras.getString(K_TITLE, null));
+        ed.putString(K_TEXT, extras.getString(K_TEXT, null));
+        ed.putString(K_ICON, extras.getString(K_ICON, null));
+        ed.putString(K_ID, extras.getString(K_ID, null));
+        ed.putString(K_IMPORTANCE, extras.getString(K_IMPORTANCE, null));
+        ed.putString(K_CHANNEL_ID, channelId);
+        ed.putString(K_CHANNEL_NAME, channelName);
+        ed.putString(K_TYPE, extras.getString(K_TYPE, null));
+        ed.apply();
+    }
+
+    private Bundle loadPersistedConfig() {
+        SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
+        if (!sp.contains(K_CHANNEL_ID) && !sp.contains(K_TITLE) && !sp.contains(K_TEXT)) {
+            return null;
+        }
+        Bundle b = new Bundle();
+        b.putString(K_TITLE, sp.getString(K_TITLE, null));
+        b.putString(K_TEXT, sp.getString(K_TEXT, null));
+        b.putString(K_ICON, sp.getString(K_ICON, null));
+        b.putString(K_ID, sp.getString(K_ID, null));
+        b.putString(K_IMPORTANCE, sp.getString(K_IMPORTANCE, "1"));
+        b.putString(K_CHANNEL_ID, sp.getString(K_CHANNEL_ID, DEFAULT_CHANNEL_ID));
+        b.putString(K_CHANNEL_NAME, sp.getString(K_CHANNEL_NAME, DEFAULT_CHANNEL_NAME));
+        b.putString(K_TYPE, sp.getString(K_TYPE, "mediaPlayback"));
+        return b;
+    }
+
+    private void clearPersistedConfig() {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().clear().apply();
     }
 
     @Override
